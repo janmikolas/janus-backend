@@ -20,6 +20,15 @@ and Agents parallel. Changing `RequiresSession` or the `SessionId` format on
 only one side makes messages unusable; keep the emulator entity and producer
 configuration coordinated.
 
+Transient transport failures that are explicitly detected before Janus sends
+`turn/start` can create a new, linked Agent Run automatically. PostgreSQL
+schedules at most three such attempts through the same outbox with delays of
+2, 4, and 8 seconds; the publisher reads only rows whose `available_at` is due.
+The queue still carries only the durable run ID, and the existing Service Bus
+session keeps each delayed retry serialized with other runs for the same Chat
+and Agent. Failures after `turn/start`, MCP authentication/configuration
+failures, and runs with partial output are never retried automatically.
+
 ## First-time setup
 
 Create the local environment file and explicitly accept the Service Bus

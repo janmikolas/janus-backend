@@ -10,6 +10,9 @@ import com.takeres.janus.chat.application.message.AddUserMessage
 import com.takeres.janus.chat.application.message.AddUserMessageCommand
 import com.takeres.janus.chat.application.rename.RenameChat
 import com.takeres.janus.chat.application.rename.RenameChatCommand
+import com.takeres.janus.chat.application.retry.RetryAgentRun
+import com.takeres.janus.chat.application.retry.RetryAgentRunCommand
+import com.takeres.janus.chat.domain.AgentRunId
 import com.takeres.janus.chat.domain.ChatId
 import com.takeres.janus.identity.application.port.AuthenticatedUser
 import com.takeres.janus.ratelimit.application.ApiRateLimiter
@@ -38,6 +41,7 @@ class ChatResource(
     private val renameChat: RenameChat,
     private val deleteChat: DeleteChat,
     private val addUserMessage: AddUserMessage,
+    private val retryAgentRun: RetryAgentRun,
     private val authenticatedUser: AuthenticatedUser,
     private val rateLimiter: ApiRateLimiter,
 ) {
@@ -88,11 +92,7 @@ class ChatResource(
         @PathParam("uuid") uuid: UUID,
         request: AddUserMessageRequest,
     ): Response {
-        val ownerId = authenticatedUser.account().id.value
-        rateLimiter.consume(
-            RateLimitPolicy.CHAT_MESSAGE,
-            RateLimitSubject(value = "user:$ownerId", ownerId = ownerId),
-        )
+        consumeChatMessageRateLimit()
         val message =
             addUserMessage.execute(
                 AddUserMessageCommand(
@@ -103,5 +103,32 @@ class ChatResource(
                 ),
             )
         return Response.status(Response.Status.CREATED).entity(UserMessageResponse.from(message)).build()
+    }
+
+    @POST
+    @Path("/{chatUuid}/agent-runs/{runUuid}/retries")
+    @Consumes(MediaType.WILDCARD)
+    @Authenticated
+    fun retryAgentRun(
+        @PathParam("chatUuid") chatUuid: UUID,
+        @PathParam("runUuid") runUuid: UUID,
+    ): Response {
+        consumeChatMessageRateLimit()
+        val retry =
+            retryAgentRun.execute(
+                RetryAgentRunCommand(
+                    chatId = ChatId(chatUuid),
+                    sourceRunId = AgentRunId(runUuid),
+                ),
+            )
+        return Response.status(Response.Status.CREATED).entity(AgentRunResponse.from(retry)).build()
+    }
+
+    private fun consumeChatMessageRateLimit() {
+        val ownerId = authenticatedUser.account().id.value
+        rateLimiter.consume(
+            RateLimitPolicy.CHAT_MESSAGE,
+            RateLimitSubject(value = "user:$ownerId", ownerId = ownerId),
+        )
     }
 }

@@ -1,6 +1,11 @@
 package com.takeres.janus.chat.integration
 
+import com.takeres.janus.chat.application.execution.AutomaticAgentRunRetryScheduler
+import com.takeres.janus.chat.application.port.AgentModelFailurePhase
 import com.takeres.janus.chat.application.port.AgentRunOutboxRepository
+import com.takeres.janus.chat.application.port.AgentRunRepository
+import com.takeres.janus.chat.domain.AgentRunId
+import com.takeres.janus.chat.domain.AgentRunRetryKind
 import io.agroal.api.AgroalDataSource
 import io.quarkus.test.junit.QuarkusTest
 import io.quarkus.test.junit.QuarkusTestProfile
@@ -8,11 +13,13 @@ import io.quarkus.test.junit.TestProfile
 import jakarta.inject.Inject
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
+import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.sql.Connection
 import java.sql.PreparedStatement
 import java.time.Instant
+import java.time.OffsetDateTime
 import java.time.ZoneOffset
 import java.util.UUID
 
@@ -26,25 +33,128 @@ class PostgresAgentRunOutboxRepositoryTest {
     @Inject
     lateinit var outbox: AgentRunOutboxRepository
 
+    @Inject
+    lateinit var agentRuns: AgentRunRepository
+
+    @Inject
+    lateinit var automaticRetryScheduler: AutomaticAgentRunRetryScheduler
+
     @Test
-    fun `loads chat and agent ids for an unpublished dispatch`() {
-        val fixture = insertFixture()
+    fun `loads only due dispatches in durable fifo order with their session ids`() {
+        val first = insertFixture(availableAt = Instant.parse("2026-08-28T12:00:00Z"))
+        val second = insertFixture(availableAt = Instant.parse("2026-08-28T12:00:00Z"))
+        val future = insertFixture(availableAt = Instant.parse("2026-08-28T12:01:00Z"))
+        val fixtures = listOf(first, second, future)
 
         try {
-            val dispatch = outbox.findUnpublished(1_000).single { it.eventId == fixture.eventId }
+            val fixtureEventIds = fixtures.mapTo(hashSetOf(), OutboxFixture::eventId)
+            val due =
+                outbox
+                    .findDue(Instant.parse("2026-08-28T12:00:30Z"), 1_000)
+                    .filter { it.eventId in fixtureEventIds }
+            val dispatch = due.first()
 
-            assertEquals(fixture.runId, dispatch.agentRunId.value)
-            assertEquals(fixture.chatId, dispatch.chatId.value)
-            assertEquals(fixture.agentId, dispatch.agentId.value)
-            assertEquals(fixture.ownerId, dispatch.ownerId.value)
+            assertEquals(listOf(first.eventId, second.eventId), due.map { it.eventId })
+            assertEquals(first.runId, dispatch.agentRunId.value)
+            assertEquals(first.chatId, dispatch.chatId.value)
+            assertEquals(first.agentId, dispatch.agentId.value)
+            assertEquals(first.ownerId, dispatch.ownerId.value)
             assertNotNull(dispatch.createdAt)
+        } finally {
+            fixtures.forEach { deleteFixture(it.ownerId) }
+        }
+    }
+
+    @Test
+    fun `creates one durable automatic child and preserves its first schedule on duplicate request`() {
+        val fixture = insertFixture(availableAt = Instant.parse("2026-08-28T12:00:00Z"))
+        try {
+            val source = requireNotNull(agentRuns.findById(AgentRunId(fixture.runId)))
+            val firstCandidate =
+                source.copy(
+                    id = AgentRunId(UUID.randomUUID()),
+                    createdAt = Instant.parse("2026-08-28T12:00:01Z"),
+                    retryOfId = source.id,
+                    retryKind = AgentRunRetryKind.AUTOMATIC,
+                    automaticRetryAttempt = 1,
+                )
+            val firstAvailableAt = Instant.parse("2026-08-28T12:00:03Z")
+            val first = requireNotNull(agentRuns.createRetry(source.id, firstCandidate, firstAvailableAt))
+            val duplicate =
+                requireNotNull(
+                    agentRuns.createRetry(
+                        source.id,
+                        firstCandidate.copy(id = AgentRunId(UUID.randomUUID())),
+                        Instant.parse("2026-08-28T12:00:09Z"),
+                    ),
+                )
+
+            assertEquals(first.id, duplicate.id)
+            dataSource.connection.use { connection ->
+                connection
+                    .prepareStatement(
+                        "SELECT COUNT(*) FROM agent_run WHERE retry_of_agent_run_id = " +
+                            "(SELECT id FROM agent_run WHERE uuid = ?) AND retry_kind = 'AUTOMATIC'",
+                    ).use { statement ->
+                        statement.setObject(1, fixture.runId)
+                        statement.executeQuery().use { result ->
+                            check(result.next())
+                            assertEquals(1L, result.getLong(1))
+                        }
+                    }
+                connection
+                    .prepareStatement(
+                        "SELECT available_at FROM agent_run_outbox WHERE agent_run_uuid = ?",
+                    ).use { statement ->
+                        statement.setObject(1, first.id.value)
+                        statement.executeQuery().use { result ->
+                            check(result.next())
+                            val persistedAvailableAt = result.getObject(1, OffsetDateTime::class.java).toInstant()
+                            assertEquals(firstAvailableAt, persistedAvailableAt)
+                        }
+                    }
+            }
         } finally {
             deleteFixture(fixture.ownerId)
         }
     }
 
-    private fun insertFixture(): OutboxFixture {
-        val fixture = OutboxFixture()
+    @Test
+    fun `fails a running source and schedules its first retry atomically`() {
+        val fixture = insertFixture(availableAt = Instant.parse("2026-08-28T12:00:00Z"))
+        try {
+            markRunning(fixture)
+
+            val result =
+                automaticRetryScheduler.failAndSchedule(
+                    runId = AgentRunId(fixture.runId),
+                    outputText = "",
+                    errorCode = "AGENT_UNAVAILABLE",
+                    errorMessage = "Agent je dočasně nedostupný.",
+                    failurePhase = AgentModelFailurePhase.SAFE_BEFORE_TURN_REQUEST,
+                )
+
+            assertEquals("FAILED", result.failedRun?.status?.name)
+            assertEquals(AgentRunRetryKind.AUTOMATIC, result.automaticRetry?.retryKind)
+            assertEquals(1, result.automaticRetry?.automaticRetryAttempt)
+            val retry = requireNotNull(result.automaticRetry)
+            val notDueYet =
+                outbox
+                    .findDue(retry.createdAt.plusSeconds(1), 1_000)
+                    .none { it.agentRunId == retry.id }
+            assertTrue(notDueYet)
+            val scheduledWhenDue =
+                outbox
+                    .findDue(retry.createdAt.plusSeconds(2), 1_000)
+                    .any { it.agentRunId == retry.id }
+            assertTrue(scheduledWhenDue)
+        } finally {
+            deleteFixture(fixture.ownerId)
+        }
+    }
+
+    private fun insertFixture(availableAt: Instant): OutboxFixture {
+        val fixture = OutboxFixture(availableAt = availableAt)
         dataSource.connection.use { connection ->
             connection.autoCommit = false
             try {
@@ -61,6 +171,18 @@ class PostgresAgentRunOutboxRepositoryTest {
             }
         }
         return fixture
+    }
+
+    private fun markRunning(fixture: OutboxFixture) {
+        dataSource.connection.use { connection ->
+            connection
+                .prepareStatement("UPDATE agent_run SET status = 'RUNNING', started_at = ? WHERE uuid = ?")
+                .use { statement ->
+                    statement.setObject(1, fixture.createdAt.atOffset(ZoneOffset.UTC))
+                    statement.setObject(2, fixture.runId)
+                    assertEquals(1, statement.executeUpdate())
+                }
+        }
     }
 
     private fun insertUser(
@@ -174,9 +296,9 @@ class PostgresAgentRunOutboxRepositoryTest {
             .prepareStatement(
                 """
                 INSERT INTO agent_run_outbox (
-                    uuid, agent_run_id, agent_run_uuid, owner_user_id, event_type, created_at
+                    uuid, agent_run_id, agent_run_uuid, owner_user_id, event_type, created_at, available_at
                 )
-                VALUES (?, ?, ?, ?, 'AGENT_RUN_REQUESTED', ?)
+                VALUES (?, ?, ?, ?, 'AGENT_RUN_REQUESTED', ?, ?)
                 """.trimIndent(),
             ).use { statement ->
                 statement.setObject(1, fixture.eventId)
@@ -184,6 +306,7 @@ class PostgresAgentRunOutboxRepositoryTest {
                 statement.setObject(3, fixture.runId)
                 statement.setObject(4, fixture.ownerId)
                 statement.setObject(5, fixture.createdAt.atOffset(ZoneOffset.UTC))
+                statement.setObject(6, fixture.availableAt.atOffset(ZoneOffset.UTC))
                 statement.executeUpdate()
             }
     }
@@ -221,6 +344,7 @@ class PostgresAgentRunOutboxRepositoryTest {
         val runId: UUID = UUID.randomUUID(),
         val eventId: UUID = UUID.randomUUID(),
         val createdAt: Instant = Instant.parse("2026-08-28T12:00:00Z"),
+        val availableAt: Instant,
     )
 }
 
@@ -231,5 +355,6 @@ class AgentRunOutboxRepositoryTestProfile : QuarkusTestProfile {
             "quarkus.mongodb.connection-string" to "mongodb://localhost:27017",
             "quarkus.mongodb.health.enabled" to "false",
             "quarkus.otel.exporter.otlp.enabled" to "false",
+            "janus.execution.enabled" to "false",
         )
 }

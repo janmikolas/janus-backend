@@ -4,6 +4,7 @@ import com.takeres.janus.agent.domain.AgentId
 import com.takeres.janus.chat.application.port.AgentRunRepository
 import com.takeres.janus.chat.domain.AgentRun
 import com.takeres.janus.chat.domain.AgentRunId
+import com.takeres.janus.chat.domain.AgentRunRetryKind
 import com.takeres.janus.chat.domain.AgentRunStatus
 import com.takeres.janus.chat.domain.ChatId
 import com.takeres.janus.chat.domain.ChatMessageId
@@ -11,6 +12,7 @@ import com.takeres.janus.identity.domain.UserId
 import io.quarkus.hibernate.orm.panache.kotlin.PanacheRepositoryBase
 import jakarta.enterprise.context.ApplicationScoped
 import jakarta.persistence.EntityManager
+import jakarta.persistence.LockModeType
 import jakarta.transaction.Transactional
 import java.time.Instant
 import java.util.UUID
@@ -59,6 +61,53 @@ class PostgresAgentRunRepository(
             .setParameter("ownerUserId", ownerId.value)
             .resultList
             .firstOrNull() as String?
+
+    @Suppress("ReturnCount")
+    override fun createRetry(
+        sourceId: AgentRunId,
+        retry: AgentRun,
+        availableAt: Instant,
+    ): AgentRun? {
+        val source = findEntityForRetry(sourceId) ?: return null
+        if (source.ownerUserId != retry.ownerId.value) return null
+        val sourceInternalId = requireNotNull(source.internalId) { "Persisted source run is missing its internal ID" }
+        val messageInternalId =
+            requireNotNull(source.messageInternalId) { "Persisted source run is missing its message ID" }
+        val agentInternalId = requireNotNull(source.agentInternalId) { "Persisted source run is missing its agent ID" }
+        check(source.publicUuid == retry.retryOfId?.value) { "Retry must reference its persisted source run" }
+        check(source.agentPublicUuid == retry.agentId.value) { "Retry must preserve its source agent" }
+        if (retry.retryKind == AgentRunRetryKind.AUTOMATIC) {
+            find(
+                "retryOfAgentRunInternalId = ?1 and retryKind = ?2",
+                sourceInternalId,
+                AgentRunRetryKind.AUTOMATIC.name,
+            ).firstResult()?.let { existing -> return toDomain(existing) }
+        }
+
+        val entity =
+            AgentRunPersistenceMapper.toEntity(
+                run = retry,
+                messageInternalId = messageInternalId,
+                agentInternalId = agentInternalId,
+                retryOfAgentRunInternalId = sourceInternalId,
+            )
+        persist(entity)
+        flush()
+        entityManager.persist(
+            AgentRunOutboxJpaEntity(
+                publicUuid = UUID.randomUUID(),
+                agentRunInternalId =
+                    requireNotNull(entity.internalId) { "Persisted agent run retry is missing its internal ID" },
+                agentRunPublicUuid = retry.id.value,
+                ownerUserId = retry.ownerId.value,
+                eventType = AGENT_RUN_REQUESTED_EVENT,
+                createdAt = retry.createdAt,
+                availableAt = availableAt,
+            ),
+        )
+        entityManager.flush()
+        return retry
+    }
 
     override fun claimQueued(
         id: AgentRunId,
@@ -213,6 +262,16 @@ class PostgresAgentRunRepository(
 
     private fun findEntity(id: AgentRunId): AgentRunJpaEntity? = find("publicUuid", id.value).firstResult()
 
+    private fun findEntityForRetry(id: AgentRunId): AgentRunJpaEntity? =
+        entityManager
+            .createQuery(
+                "select agentRun from AgentRunJpaEntity agentRun where agentRun.publicUuid = :uuid",
+                AgentRunJpaEntity::class.java,
+            ).setParameter("uuid", id.value)
+            .setLockMode(LockModeType.PESSIMISTIC_WRITE)
+            .resultList
+            .firstOrNull()
+
     private fun toDomain(entity: AgentRunJpaEntity): AgentRun {
         val row =
             entityManager
@@ -231,5 +290,9 @@ class PostgresAgentRunRepository(
             chatId = ChatId(row[0] as UUID),
             messageId = ChatMessageId(row[1] as UUID),
         )
+    }
+
+    private companion object {
+        const val AGENT_RUN_REQUESTED_EVENT = "AGENT_RUN_REQUESTED"
     }
 }

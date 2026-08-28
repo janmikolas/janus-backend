@@ -5,29 +5,35 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.node.ObjectNode
 import com.takeres.janus.agent.domain.ConnectorCode
 import com.takeres.janus.chat.application.port.AgentModelClient
+import com.takeres.janus.chat.application.port.AgentModelFailurePhase
 import com.takeres.janus.chat.application.port.AgentModelProgress
 import com.takeres.janus.chat.application.port.AgentModelProgressListener
 import com.takeres.janus.chat.application.port.AgentModelRequest
 import com.takeres.janus.chat.application.port.AgentModelResult
+import com.takeres.janus.chat.application.port.AgentModelTransientException
 import com.takeres.janus.chat.application.port.AgentRunInterrupter
 import com.takeres.janus.chat.domain.AgentRunId
 import io.quarkus.runtime.Startup
 import jakarta.enterprise.context.ApplicationScoped
 import org.eclipse.microprofile.config.inject.ConfigProperty
 import org.jboss.logging.Logger
+import java.io.IOException
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.WebSocket
+import java.net.http.WebSocketHandshakeException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Duration
 import java.util.Optional
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.TimeoutException
 
 @ApplicationScoped
 @Startup
@@ -55,7 +61,7 @@ class CodexAppServerClient(
         activeExecutions[runId.value]?.requestInterrupt()
     }
 
-    @Suppress("ThrowsCount")
+    @Suppress("LongMethod", "ThrowsCount")
     override fun execute(
         request: AgentModelRequest,
         listener: AgentModelProgressListener,
@@ -74,23 +80,34 @@ class CodexAppServerClient(
             val session = CodexSession(objectMapper, listener)
             val token = readCapabilityToken()
             val webSocket =
-                httpClient
-                    .newWebSocketBuilder()
-                    .connectTimeout(Duration.ofSeconds(10))
-                    .header("Authorization", "Bearer $token")
-                    .buildAsync(URI.create(serverUrl), session)
-                    .get(10, TimeUnit.SECONDS)
+                withTransientTransportPhase(AgentModelFailurePhase.SAFE_BEFORE_TURN_REQUEST) {
+                    httpClient
+                        .newWebSocketBuilder()
+                        .connectTimeout(Duration.ofSeconds(10))
+                        .header("Authorization", "Bearer $token")
+                        .buildAsync(URI.create(serverUrl), session)
+                        .get(10, TimeUnit.SECONDS)
+                }
 
             try {
-                initialize(webSocket, session)
-                val threadId = openThread(webSocket, session, request)
+                val threadId =
+                    withTransientTransportPhase(AgentModelFailurePhase.SAFE_BEFORE_TURN_REQUEST) {
+                        initialize(webSocket, session)
+                        openThread(webSocket, session, request)
+                    }
                 session.activateThread(threadId)
-                val turnId = startTurn(webSocket, session, threadId, request)
-                session.activateTurn(turnId)
+                val turnId =
+                    withTransientTransportPhase(AgentModelFailurePhase.TURN_START_UNCERTAIN) {
+                        startTurn(webSocket, session, threadId, request)
+                    }
                 listener.onProgress(AgentModelProgress.Started(threadId, turnId))
+                session.activateTurn(turnId)
                 activeExecution.activate(webSocket, session, threadId, turnId)
 
-                val terminal = session.awaitTerminal(timeout)
+                val terminal =
+                    withTransientTransportPhase(AgentModelFailurePhase.TURN_STARTED) {
+                        session.awaitTerminal(timeout)
+                    }
                 when (terminal.status) {
                     "completed" -> {
                         AgentModelResult(
@@ -281,12 +298,51 @@ class CodexAppServerClient(
             ?: throw CodexConfigurationException("Configured Codex capability-token file is unavailable")
     }
 
+    @Suppress("SwallowedException", "TooGenericExceptionCaught")
+    private inline fun <T> withTransientTransportPhase(
+        phase: AgentModelFailurePhase,
+        block: () -> T,
+    ): T =
+        try {
+            block()
+        } catch (exception: Exception) {
+            if (exception.isKnownCodexFailure()) {
+                throw exception
+            }
+            val cause = exception.transportCause()
+            if (
+                cause is WebSocketHandshakeException &&
+                cause.response.statusCode() in AUTHENTICATION_FAILURE_STATUSES
+            ) {
+                throw CodexConfigurationException("Codex app-server rejected the configured capability token")
+            }
+            if (cause is IOException || cause is TimeoutException) {
+                throw AgentModelTransientException(phase, cause)
+            }
+            throw exception
+        }
+
+    private fun Exception.isKnownCodexFailure(): Boolean =
+        this is AgentModelTransientException ||
+            this is CodexConfigurationException ||
+            this is CodexProtocolException ||
+            this is CodexExecutionException
+
+    private fun Throwable.transportCause(): Throwable {
+        var current = this
+        while ((current is CompletionException || current is ExecutionException) && current.cause != null) {
+            current = requireNotNull(current.cause)
+        }
+        return current
+    }
+
     private companion object {
         val LOG: Logger = Logger.getLogger(CodexAppServerClient::class.java)
         const val INITIALIZE_REQUEST_ID = 1L
         const val THREAD_OPEN_REQUEST_ID = 2L
         const val TURN_START_REQUEST_ID = 3L
         const val TURN_INTERRUPT_REQUEST_ID = 4L
+        val AUTHENTICATION_FAILURE_STATUSES = setOf(401, 403)
     }
 }
 
@@ -350,22 +406,16 @@ private class CodexSession(
 ) : WebSocket.Listener {
     private val pendingRequests = ConcurrentHashMap<Long, CompletableFuture<JsonNode>>()
     private val terminal = CompletableFuture<CodexTerminal>()
-    private val activeThreadId = AtomicReference<String?>()
-    private val activeTurnId = AtomicReference<String?>()
+    private val turnNotifications = CodexTurnNotificationGate()
     private val output = StringBuilder()
     private val partialFrame = StringBuilder()
 
     fun activateThread(threadId: String) {
-        activeThreadId.set(threadId)
+        turnNotifications.activateThread(threadId)
     }
 
     fun activateTurn(turnId: String) {
-        val eventTurnId = activeTurnId.get()
-        if (eventTurnId == null) {
-            activeTurnId.set(turnId)
-        } else {
-            check(eventTurnId == turnId) { "Codex turn response does not match its streamed notifications" }
-        }
+        turnNotifications.activateTurn(turnId, ::handleNotification)
     }
 
     fun request(
@@ -456,9 +506,12 @@ private class CodexSession(
 
         val method = message.path("method").asText()
         val params = message.path("params")
-        if (!matchesActiveTurn(params)) return
+        turnNotifications.accept(CodexTurnNotification(method, params), ::handleNotification)
+    }
 
-        when (method) {
+    private fun handleNotification(notification: CodexTurnNotification) {
+        val params = notification.params
+        when (notification.method) {
             "item/agentMessage/delta" -> {
                 val delta = params.path("delta").asText()
                 val snapshot =
@@ -484,25 +537,6 @@ private class CodexSession(
                     )
                 }
             }
-        }
-    }
-
-    @Suppress("ReturnCount")
-    private fun matchesActiveTurn(params: JsonNode): Boolean {
-        val expectedThread = activeThreadId.get() ?: return false
-        val threadId = params.path("threadId").asText()
-        val turnId =
-            if (params.has("turnId")) {
-                params.path("turnId").asText()
-            } else {
-                params.path("turn").path("id").asText()
-            }
-        if (threadId != expectedThread || turnId.isBlank()) return false
-        val expectedTurn = activeTurnId.get()
-        return if (expectedTurn == null) {
-            activeTurnId.compareAndSet(null, turnId) || activeTurnId.get() == turnId
-        } else {
-            turnId == expectedTurn
         }
     }
 
@@ -534,6 +568,65 @@ private class CodexSession(
     private companion object {
         const val REQUEST_TIMEOUT_SECONDS = 30L
     }
+}
+
+internal data class CodexTurnNotification(
+    val method: String,
+    val params: JsonNode,
+)
+
+internal class CodexTurnNotificationGate {
+    private val lock = Any()
+    private var activeThreadId: String? = null
+    private var activeTurnId: String? = null
+    private val buffered = mutableListOf<CodexTurnNotification>()
+
+    fun activateThread(threadId: String) {
+        synchronized(lock) {
+            activeThreadId = threadId
+            activeTurnId = null
+            buffered.clear()
+        }
+    }
+
+    fun activateTurn(
+        turnId: String,
+        consume: (CodexTurnNotification) -> Unit,
+    ) {
+        synchronized(lock) {
+            check(activeTurnId == null || activeTurnId == turnId) { "Codex turn was already activated" }
+            activeTurnId = turnId
+            val matching = buffered.filter { notification -> notification.turnId() == turnId }
+            buffered.clear()
+            matching.forEach(consume)
+        }
+    }
+
+    fun accept(
+        notification: CodexTurnNotification,
+        consume: (CodexTurnNotification) -> Unit,
+    ) {
+        synchronized(lock) {
+            val expectedThreadId = activeThreadId ?: return
+            val threadId = notification.params.path("threadId").asText()
+            val turnId = notification.turnId()
+            if (threadId != expectedThreadId || turnId.isBlank()) return
+
+            val expectedTurnId = activeTurnId
+            if (expectedTurnId == null) {
+                buffered += notification
+            } else if (turnId == expectedTurnId) {
+                consume(notification)
+            }
+        }
+    }
+
+    private fun CodexTurnNotification.turnId(): String =
+        if (params.has("turnId")) {
+            params.path("turnId").asText()
+        } else {
+            params.path("turn").path("id").asText()
+        }
 }
 
 class CodexConfigurationException(

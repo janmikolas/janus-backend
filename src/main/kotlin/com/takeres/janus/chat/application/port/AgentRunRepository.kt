@@ -21,6 +21,12 @@ interface AgentRunRepository {
         ownerId: UserId,
     ): String?
 
+    fun createRetry(
+        sourceId: AgentRunId,
+        retry: AgentRun,
+        availableAt: Instant = retry.createdAt,
+    ): AgentRun?
+
     fun claimQueued(
         id: AgentRunId,
         startedAt: Instant,

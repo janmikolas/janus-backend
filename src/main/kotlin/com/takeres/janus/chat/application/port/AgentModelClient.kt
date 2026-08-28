@@ -3,6 +3,17 @@ package com.takeres.janus.chat.application.port
 import com.takeres.janus.agent.domain.ConnectorCode
 import java.util.UUID
 
+enum class AgentModelFailurePhase {
+    SAFE_BEFORE_TURN_REQUEST,
+    TURN_START_UNCERTAIN,
+    TURN_STARTED,
+}
+
+class AgentModelTransientException(
+    val phase: AgentModelFailurePhase,
+    cause: Throwable,
+) : RuntimeException("Transient agent model transport failure during $phase", cause)
+
 data class AgentModelRequest(
     val runId: UUID,
     val prompt: String,

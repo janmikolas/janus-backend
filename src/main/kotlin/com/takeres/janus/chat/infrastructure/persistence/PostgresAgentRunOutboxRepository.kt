@@ -20,7 +20,10 @@ class PostgresAgentRunOutboxRepository(
     private val entityManager: EntityManager,
 ) : PanacheRepositoryBase<AgentRunOutboxJpaEntity, Long>,
     AgentRunOutboxRepository {
-    override fun findUnpublished(limit: Int): List<PendingAgentRunDispatch> {
+    override fun findDue(
+        availableAt: Instant,
+        limit: Int,
+    ): List<PendingAgentRunDispatch> {
         require(limit in 1..MAXIMUM_BATCH_SIZE) { "Outbox batch size must be between 1 and $MAXIMUM_BATCH_SIZE" }
         return entityManager
             .createQuery(
@@ -34,13 +37,15 @@ class PostgresAgentRunOutboxRepository(
                     ChatMessageJpaEntity message,
                     ChatJpaEntity chat
                 where outbox.publishedAt is null
+                    and outbox.availableAt <= :availableAt
                     and agentRun.internalId = outbox.agentRunInternalId
                     and message.internalId = agentRun.messageInternalId
                     and chat.internalId = message.chatInternalId
-                order by outbox.createdAt, outbox.internalId
+                order by outbox.availableAt, outbox.internalId
                 """.trimIndent(),
                 Tuple::class.java,
-            ).setMaxResults(limit)
+            ).setParameter("availableAt", availableAt)
+            .setMaxResults(limit)
             .resultList
             .map(::toDispatch)
     }

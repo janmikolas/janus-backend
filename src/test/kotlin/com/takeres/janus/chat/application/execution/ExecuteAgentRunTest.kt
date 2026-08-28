@@ -3,14 +3,17 @@ package com.takeres.janus.chat.application.execution
 import com.takeres.janus.agent.domain.AgentId
 import com.takeres.janus.agent.domain.ConnectorCode
 import com.takeres.janus.chat.application.port.AgentModelClient
+import com.takeres.janus.chat.application.port.AgentModelFailurePhase
 import com.takeres.janus.chat.application.port.AgentModelProgress
 import com.takeres.janus.chat.application.port.AgentModelProgressListener
 import com.takeres.janus.chat.application.port.AgentModelRequest
 import com.takeres.janus.chat.application.port.AgentModelResult
+import com.takeres.janus.chat.application.port.AgentModelTransientException
 import com.takeres.janus.chat.application.port.AgentRunRepository
 import com.takeres.janus.chat.application.port.ChatRepository
 import com.takeres.janus.chat.domain.AgentRun
 import com.takeres.janus.chat.domain.AgentRunId
+import com.takeres.janus.chat.domain.AgentRunRetryKind
 import com.takeres.janus.chat.domain.AgentRunStatus
 import com.takeres.janus.chat.domain.AgentRunToolPolicy
 import com.takeres.janus.chat.domain.Chat
@@ -25,6 +28,8 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.io.IOException
+import java.time.Duration
 import java.time.Instant
 import java.util.UUID
 
@@ -34,12 +39,7 @@ class ExecuteAgentRunTest {
         val fixture = fixture()
         val model = SuccessfulModelClient()
         val published = mutableListOf<AgentRun>()
-        val useCase =
-            ExecuteAgentRun(
-                AgentRunState(fixture.runs, fixture.chats),
-                model,
-                published::add,
-            )
+        val useCase = fixture.executeAgentRun(model, published::add)
 
         val outcome = useCase.execute(fixture.run.id)
 
@@ -74,7 +74,7 @@ class ExecuteAgentRunTest {
     fun `resumes the latest compatible thread for the same chat and agent`() {
         val fixture = fixture(resumeThreadId = "thread-existing")
         val model = SuccessfulModelClient()
-        val useCase = ExecuteAgentRun(AgentRunState(fixture.runs, fixture.chats), model, {})
+        val useCase = fixture.executeAgentRun(model)
 
         useCase.execute(fixture.run.id)
 
@@ -89,7 +89,7 @@ class ExecuteAgentRunTest {
                 connectorCodes = setOf(ConnectorCode.ROHLIK, ConnectorCode.KOSIK),
             )
         val model = SuccessfulModelClient()
-        val useCase = ExecuteAgentRun(AgentRunState(fixture.runs, fixture.chats), model, {})
+        val useCase = fixture.executeAgentRun(model)
 
         useCase.execute(fixture.run.id)
 
@@ -109,7 +109,7 @@ class ExecuteAgentRunTest {
                 connectorCodes = setOf(ConnectorCode.ROHLIK),
             )
         val model = SuccessfulModelClient()
-        val useCase = ExecuteAgentRun(AgentRunState(fixture.runs, fixture.chats), model, {})
+        val useCase = fixture.executeAgentRun(model)
 
         useCase.execute(fixture.run.id)
 
@@ -126,58 +126,118 @@ class ExecuteAgentRunTest {
     fun `persists a model failure without hiding streamed partial output`() {
         val fixture = fixture()
         val published = mutableListOf<AgentRun>()
-        val useCase =
-            ExecuteAgentRun(
-                AgentRunState(fixture.runs, fixture.chats),
-                FailingModelClient(),
-                published::add,
-            )
+        val useCase = fixture.executeAgentRun(FailingModelClient(), published::add)
 
         val outcome = useCase.execute(fixture.run.id)
 
         assertEquals(AgentRunExecutionOutcome.EXECUTED, outcome)
         assertEquals(AgentRunStatus.FAILED, fixture.runs.current.status)
         assertEquals("Částečná odpověď", fixture.runs.current.outputText)
-        assertEquals("CODEX_UPSTREAM", fixture.runs.current.errorCode)
+        assertEquals("AGENT_EXECUTION_FAILED", fixture.runs.current.errorCode)
+        assertEquals("Agent odpověď nedokončil. Zkuste to prosím znovu.", fixture.runs.current.errorMessage)
         assertEquals(AgentRunStatus.FAILED, published.last().status)
     }
 
     @Test
-    fun `persists a safe generic failure when Codex is unavailable`() {
+    fun `persists a provider-neutral generic failure when the agent is unavailable`() {
         val fixture = fixture()
-        val useCase =
-            ExecuteAgentRun(
-                AgentRunState(fixture.runs, fixture.chats),
-                UnavailableModelClient(),
-                {},
-            )
+        val useCase = fixture.executeAgentRun(UnavailableModelClient())
 
         val outcome = useCase.execute(fixture.run.id)
 
         assertEquals(AgentRunExecutionOutcome.EXECUTED, outcome)
         assertEquals(AgentRunStatus.FAILED, fixture.runs.current.status)
-        assertEquals("CODEX_UNAVAILABLE", fixture.runs.current.errorCode)
-        assertEquals("Codex execution failed", fixture.runs.current.errorMessage)
+        assertEquals("AGENT_UNAVAILABLE", fixture.runs.current.errorCode)
+        assertEquals("Agent je dočasně nedostupný. Zkuste to prosím znovu.", fixture.runs.current.errorMessage)
+        assertTrue(fixture.runs.createdRetries.isEmpty())
     }
 
     @Test
     fun `reports an actionable failure when selected MCP authentication expired`() {
         val fixture = fixture()
-        val useCase =
-            ExecuteAgentRun(
-                AgentRunState(fixture.runs, fixture.chats),
-                AuthenticationRequiredModelClient(),
-                {},
-            )
+        val useCase = fixture.executeAgentRun(AuthenticationRequiredModelClient())
 
         useCase.execute(fixture.run.id)
 
         assertEquals(AgentRunStatus.FAILED, fixture.runs.current.status)
         assertEquals("MCP_AUTH_REQUIRED", fixture.runs.current.errorCode)
         assertEquals(
-            "MCP připojení vyžaduje nové přihlášení v lokálním Codexu",
+            "Připojení nástroje vyžaduje nové přihlášení.",
             fixture.runs.current.errorMessage,
         )
+        assertTrue(fixture.runs.createdRetries.isEmpty())
+    }
+
+    @Test
+    fun `schedules safe pre-turn failures up to three times with exponential backoff`() {
+        val sourceRetries =
+            listOf(
+                Triple(null, 0, 1),
+                Triple(AgentRunRetryKind.MANUAL, 0, 1),
+                Triple(AgentRunRetryKind.AUTOMATIC, 1, 2),
+                Triple(AgentRunRetryKind.AUTOMATIC, 2, 3),
+            )
+
+        sourceRetries.forEach { (retryKind, attempt, expectedAttempt) ->
+            val fixture = fixture(retryKind = retryKind, automaticRetryAttempt = attempt)
+            val published = mutableListOf<AgentRun>()
+            fixture
+                .executeAgentRun(TransientModelClient(AgentModelFailurePhase.SAFE_BEFORE_TURN_REQUEST), published::add)
+                .execute(fixture.run.id)
+
+            val (retry, availableAt) = fixture.runs.createdRetries.single()
+            assertEquals(AgentRunRetryKind.AUTOMATIC, retry.retryKind)
+            assertEquals(expectedAttempt, retry.automaticRetryAttempt)
+            assertEquals(fixture.run.id, retry.retryOfId)
+            assertEquals(Duration.ofSeconds(1L shl expectedAttempt), Duration.between(retry.createdAt, availableAt))
+            assertEquals(
+                listOf(AgentRunStatus.QUEUED, AgentRunStatus.FAILED),
+                published.takeLast(2).map(AgentRun::status),
+            )
+        }
+    }
+
+    @Test
+    fun `does not schedule a fourth automatic retry`() {
+        val fixture = fixture(retryKind = AgentRunRetryKind.AUTOMATIC, automaticRetryAttempt = 3)
+
+        fixture
+            .executeAgentRun(TransientModelClient(AgentModelFailurePhase.SAFE_BEFORE_TURN_REQUEST))
+            .execute(fixture.run.id)
+
+        assertEquals(AgentRunStatus.FAILED, fixture.runs.current.status)
+        assertTrue(fixture.runs.createdRetries.isEmpty())
+    }
+
+    @Test
+    fun `does not automatically retry an uncertain or started turn`() {
+        listOf(
+            AgentModelFailurePhase.TURN_START_UNCERTAIN,
+            AgentModelFailurePhase.TURN_STARTED,
+        ).forEach { phase ->
+            val fixture = fixture()
+
+            fixture.executeAgentRun(TransientModelClient(phase)).execute(fixture.run.id)
+
+            assertEquals(AgentRunStatus.FAILED, fixture.runs.current.status)
+            assertTrue(fixture.runs.createdRetries.isEmpty())
+        }
+    }
+
+    @Test
+    fun `does not automatically retry a safe pre-turn failure with partial output`() {
+        val fixture = fixture()
+
+        fixture
+            .executeAgentRun(
+                TransientModelClient(
+                    phase = AgentModelFailurePhase.SAFE_BEFORE_TURN_REQUEST,
+                    partialOutput = "Částečný výstup",
+                ),
+            ).execute(fixture.run.id)
+
+        assertEquals("Částečný výstup", fixture.runs.current.outputText)
+        assertTrue(fixture.runs.createdRetries.isEmpty())
     }
 
     @Test
@@ -185,11 +245,9 @@ class ExecuteAgentRunTest {
         val fixture = fixture(status = AgentRunStatus.RUNNING)
         val model = CountingModelClient()
         val useCase =
-            ExecuteAgentRun(
-                AgentRunState(fixture.runs, fixture.chats),
-                model,
-                { error("No event should be emitted for a duplicate delivery") },
-            )
+            fixture.executeAgentRun(model) {
+                error("No event should be emitted for a duplicate delivery")
+            }
 
         val outcome = useCase.execute(fixture.run.id)
 
@@ -233,7 +291,7 @@ class ExecuteAgentRunTest {
                 fixture.runs.cancel(fixture.run.id, Instant.parse("2026-08-28T10:00:02Z"))
             }
         val published = mutableListOf<AgentRun>()
-        val useCase = ExecuteAgentRun(AgentRunState(fixture.runs, fixture.chats), model, published::add)
+        val useCase = fixture.executeAgentRun(model, published::add)
 
         val outcome = useCase.execute(fixture.run.id)
 
@@ -248,6 +306,8 @@ class ExecuteAgentRunTest {
         agentInstructions: String = "Jen stručně.",
         connectorCodes: Set<ConnectorCode> = setOf(ConnectorCode.KOSIK),
         resumeThreadId: String? = null,
+        retryKind: AgentRunRetryKind? = null,
+        automaticRetryAttempt: Int = 0,
     ): Fixture {
         val ownerId = UserId(UUID.randomUUID())
         val chatId = ChatId(UUID.randomUUID())
@@ -275,6 +335,9 @@ class ExecuteAgentRunTest {
                 createdAt = Instant.parse("2026-08-28T10:00:00Z"),
                 startedAt = if (status == AgentRunStatus.RUNNING) Instant.parse("2026-08-28T10:00:01Z") else null,
                 completedAt = null,
+                retryOfId = retryKind?.let { AgentRunId(UUID.randomUUID()) },
+                retryKind = retryKind,
+                automaticRetryAttempt = automaticRetryAttempt,
             )
         val message =
             UserMessage(
@@ -303,6 +366,19 @@ private data class Fixture(
     val runs: MutableAgentRunRepository,
     val chats: FixedChatRepository,
 )
+
+private fun Fixture.executeAgentRun(
+    modelClient: AgentModelClient,
+    publish: (AgentRun) -> Unit = {},
+): ExecuteAgentRun {
+    val state = AgentRunState(runs, chats)
+    return ExecuteAgentRun(
+        state = state,
+        modelClient = modelClient,
+        events = publish,
+        automaticRetryScheduler = AutomaticAgentRunRetryScheduler(state, runs),
+    )
+}
 
 private class SuccessfulModelClient : AgentModelClient {
     lateinit var request: AgentModelRequest
@@ -347,6 +423,19 @@ private class AuthenticationRequiredModelClient : AgentModelClient {
         )
 }
 
+private class TransientModelClient(
+    private val phase: AgentModelFailurePhase,
+    private val partialOutput: String? = null,
+) : AgentModelClient {
+    override fun execute(
+        request: AgentModelRequest,
+        listener: AgentModelProgressListener,
+    ): AgentModelResult {
+        partialOutput?.let { listener.onProgress(AgentModelProgress.Output(it)) }
+        throw AgentModelTransientException(phase, IOException("Test transport failure"))
+    }
+}
+
 private class CountingModelClient : AgentModelClient {
     var calls = 0
 
@@ -377,6 +466,7 @@ private class MutableAgentRunRepository(
     private val resumableThreadId: String?,
 ) : AgentRunRepository {
     var current: AgentRun = initial
+    val createdRetries = mutableListOf<Pair<AgentRun, Instant>>()
 
     override fun findById(id: AgentRunId): AgentRun? = current.takeIf { it.id == id }
 
@@ -393,6 +483,16 @@ private class MutableAgentRunRepository(
         resumableThreadId.takeIf {
             current.chatId == chatId && current.agentId == agentId && current.ownerId == ownerId
         }
+
+    override fun createRetry(
+        sourceId: AgentRunId,
+        retry: AgentRun,
+        availableAt: Instant,
+    ): AgentRun {
+        check(sourceId == current.id)
+        createdRetries += retry to availableAt
+        return retry
+    }
 
     override fun claimQueued(
         id: AgentRunId,

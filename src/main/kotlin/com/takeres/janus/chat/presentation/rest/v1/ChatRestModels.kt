@@ -89,10 +89,14 @@ data class AgentRunResponse(
     val createdAt: Instant,
     val startedAt: Instant?,
     val completedAt: Instant?,
+    val retryOfUuid: UUID?,
+    val retryKind: String?,
+    val automaticRetryAttempt: Int,
 ) {
     companion object {
-        fun from(run: AgentRun): AgentRunResponse =
-            AgentRunResponse(
+        fun from(run: AgentRun): AgentRunResponse {
+            val failure = publicFailure(run)
+            return AgentRunResponse(
                 uuid = run.id.value,
                 messageUuid = run.messageId.value,
                 agentUuid = run.agentId.value,
@@ -103,14 +107,59 @@ data class AgentRunResponse(
                 toolPolicy = run.toolPolicy.name,
                 connectorCodes = run.connectorCodes.map { it.name }.sorted(),
                 outputText = run.outputText,
-                errorCode = run.errorCode,
-                errorMessage = run.errorMessage,
+                errorCode = failure.code,
+                errorMessage = failure.message,
                 createdAt = run.createdAt,
                 startedAt = run.startedAt,
                 completedAt = run.completedAt,
+                retryOfUuid = run.retryOfId?.value,
+                retryKind = run.retryKind?.name,
+                automaticRetryAttempt = run.automaticRetryAttempt,
             )
+        }
+
+        private fun publicFailure(run: AgentRun): PublicAgentRunFailure {
+            val code = run.errorCode ?: return PublicAgentRunFailure(null, null)
+            return when {
+                code == "MCP_AUTH_REQUIRED" -> {
+                    PublicAgentRunFailure(code, "Připojení nástroje vyžaduje nové přihlášení.")
+                }
+
+                code == "AGENT_TIMEOUT" || code.contains("TIMEOUT", ignoreCase = true) -> {
+                    PublicAgentRunFailure(
+                        "AGENT_TIMEOUT",
+                        "Odpověď agenta trvala příliš dlouho. Zkuste to prosím znovu.",
+                    )
+                }
+
+                code == "AGENT_UNAVAILABLE" ||
+                    code.contains("UNAVAILABLE", ignoreCase = true) ||
+                    code.contains("DISCONNECTED", ignoreCase = true) -> {
+                    PublicAgentRunFailure(
+                        "AGENT_UNAVAILABLE",
+                        "Agent je dočasně nedostupný. Zkuste to prosím znovu.",
+                    )
+                }
+
+                code == "MESSAGE_NOT_FOUND" -> {
+                    PublicAgentRunFailure(code, "Zdrojová zpráva pro tento běh už není dostupná.")
+                }
+
+                else -> {
+                    PublicAgentRunFailure(
+                        "AGENT_EXECUTION_FAILED",
+                        "Agent odpověď nedokončil. Zkuste to prosím znovu.",
+                    )
+                }
+            }
+        }
     }
 }
+
+private data class PublicAgentRunFailure(
+    val code: String?,
+    val message: String?,
+)
 
 data class ChatErrorResponse(
     val code: String,

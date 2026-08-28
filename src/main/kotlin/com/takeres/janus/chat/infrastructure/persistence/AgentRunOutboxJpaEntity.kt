@@ -14,7 +14,7 @@ import java.util.UUID
 @Entity
 @Table(
     name = "agent_run_outbox",
-    indexes = [Index(name = "ix_agent_run_outbox_created_at", columnList = "created_at, uuid")],
+    indexes = [Index(name = "ix_agent_run_outbox_due", columnList = "available_at, id")],
     uniqueConstraints = [
         UniqueConstraint(name = "uq_agent_run_outbox_run_event", columnNames = ["agent_run_id", "event_type"]),
     ],
@@ -36,6 +36,8 @@ class AgentRunOutboxJpaEntity(
     var eventType: String = "",
     @field:Column(name = "created_at", nullable = false)
     var createdAt: Instant = Instant.EPOCH,
+    @field:Column(name = "available_at", nullable = false)
+    var availableAt: Instant = createdAt,
     @field:Column(name = "published_at")
     var publishedAt: Instant? = null,
 )

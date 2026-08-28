@@ -10,6 +10,7 @@ import jakarta.persistence.GenerationType
 import jakarta.persistence.Id
 import jakarta.persistence.Index
 import jakarta.persistence.JoinColumn
+import jakarta.persistence.ManyToOne
 import jakarta.persistence.Table
 import jakarta.persistence.UniqueConstraint
 import java.time.Instant
@@ -85,4 +86,17 @@ class AgentRunJpaEntity(
     var startedAt: Instant? = null,
     @field:Column(name = "completed_at")
     var completedAt: Instant? = null,
+    @field:Column(name = "retry_of_agent_run_id")
+    var retryOfAgentRunInternalId: Long? = null,
+    @field:ManyToOne(fetch = FetchType.LAZY)
+    @field:JoinColumn(
+        name = "retry_of_agent_run_id",
+        insertable = false,
+        updatable = false,
+    )
+    var retryOfAgentRun: AgentRunJpaEntity? = null,
+    @field:Column(name = "retry_kind", length = 16)
+    var retryKind: String? = null,
+    @field:Column(name = "automatic_retry_attempt", nullable = false)
+    var automaticRetryAttempt: Int = 0,
 )

@@ -26,7 +26,6 @@ import java.time.Duration
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
-import java.util.function.Consumer
 
 @Path("/v1/chats/{uuid}/events")
 class ChatEventResource(
@@ -35,7 +34,7 @@ class ChatEventResource(
     private val objectMapper: ObjectMapper,
     private val rateLimiter: ApiRateLimiter,
     @ConfigProperty(name = "janus.rate-limit.sse.heartbeat-interval", defaultValue = "PT30S")
-    private val heartbeatInterval: Duration = Duration.ofSeconds(DEFAULT_HEARTBEAT_SECONDS),
+    private val heartbeatInterval: Duration,
 ) {
     @Context
     lateinit var sse: Sse
@@ -71,7 +70,7 @@ class ChatEventResource(
                     .merging()
                     .streams(agentRunEvents(limitedChat), leaseHeartbeats(limitedChat.lease))
             }.onTermination()
-            .invoke(Runnable { leaseLifecycle.close() })
+            .call { closeLeaseOnWorker(leaseLifecycle) }
     }
 
     private fun agentRunEvents(limitedChat: RateLimitedChat): Multi<OutboundSseEvent> =
@@ -98,11 +97,25 @@ class ChatEventResource(
             .ticks()
             .every(interval)
             .onItem()
-            .invoke(
-                Consumer<Long> {
-                    check(lease.renew()) { "The SSE rate-limit lease could not be renewed." }
-                },
-            )
+            .transformToUniAndConcatenate { tick -> renewLeaseOnWorker(lease, tick) }
+
+    internal fun renewLeaseOnWorker(
+        lease: RateLimitLease,
+        tick: Long,
+    ): Uni<Long> =
+        Uni
+            .createFrom()
+            .item {
+                check(lease.renew()) { "The SSE rate-limit lease could not be renewed." }
+                tick
+            }.runSubscriptionOn(Infrastructure.getDefaultWorkerPool())
+
+    private fun closeLeaseOnWorker(leaseLifecycle: LeaseLifecycle): Uni<Void> =
+        Uni
+            .createFrom()
+            .item { leaseLifecycle.close() }
+            .runSubscriptionOn(Infrastructure.getDefaultWorkerPool())
+            .replaceWithVoid()
 
     private data class RateLimitedChat(
         val chatId: ChatId,
@@ -125,9 +138,5 @@ class ChatEventResource(
             terminated.set(true)
             lease.getAndSet(null)?.close()
         }
-    }
-
-    private companion object {
-        const val DEFAULT_HEARTBEAT_SECONDS = 30L
     }
 }

@@ -18,3 +18,15 @@ class ChatNotFoundException :
         "chat_not_found",
         "Chat nebyl nalezen.",
     )
+
+class AgentRunNotFoundException :
+    ChatApplicationException(
+        "agent_run_not_found",
+        "Běh agenta nebyl nalezen.",
+    )
+
+class AgentRunRetryConflictException :
+    ChatApplicationException(
+        "agent_run_retry_conflict",
+        "Znovu spustit lze pouze neúspěšný běh agenta.",
+    )

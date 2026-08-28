@@ -17,7 +17,10 @@ data class PendingAgentRunDispatch(
 )
 
 interface AgentRunOutboxRepository {
-    fun findUnpublished(limit: Int): List<PendingAgentRunDispatch>
+    fun findDue(
+        availableAt: Instant,
+        limit: Int,
+    ): List<PendingAgentRunDispatch>
 
     fun markPublished(
         eventId: UUID,

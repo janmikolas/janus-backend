@@ -2,9 +2,11 @@ package com.takeres.janus.chat.application.execution
 
 import com.takeres.janus.agent.domain.ConnectorCode
 import com.takeres.janus.chat.application.port.AgentModelClient
+import com.takeres.janus.chat.application.port.AgentModelFailurePhase
 import com.takeres.janus.chat.application.port.AgentModelProgress
 import com.takeres.janus.chat.application.port.AgentModelProgressListener
 import com.takeres.janus.chat.application.port.AgentModelRequest
+import com.takeres.janus.chat.application.port.AgentModelTransientException
 import com.takeres.janus.chat.application.port.AgentRunEventPublisher
 import com.takeres.janus.chat.domain.AgentRun
 import com.takeres.janus.chat.domain.AgentRunId
@@ -28,6 +30,7 @@ class ExecuteAgentRun(
     private val state: AgentRunState,
     private val modelClient: AgentModelClient,
     private val events: AgentRunEventPublisher,
+    private val automaticRetryScheduler: AutomaticAgentRunRetryScheduler,
 ) {
     @Suppress("ReturnCount", "TooGenericExceptionCaught")
     fun execute(runId: AgentRunId): AgentRunExecutionOutcome {
@@ -43,7 +46,7 @@ class ExecuteAgentRun(
 
         val prompt = state.prompt(run)
         if (prompt == null) {
-            fail(run, "MESSAGE_NOT_FOUND", "The source message for this run is no longer available")
+            fail(run, "MESSAGE_NOT_FOUND", "Zdrojová zpráva pro tento běh už není dostupná.")
             return AgentRunExecutionOutcome.EXECUTED
         }
 
@@ -88,7 +91,7 @@ class ExecuteAgentRun(
                 run.id.value,
                 failure.code,
             )
-            fail(run, failure.code, failure.message, streamedOutput)
+            fail(run, failure.code, failure.message, streamedOutput, failure.phase)
             AgentRunExecutionOutcome.EXECUTED
         }
     }
@@ -98,8 +101,18 @@ class ExecuteAgentRun(
         errorCode: String,
         errorMessage: String,
         outputText: String = run.outputText,
+        failurePhase: AgentModelFailurePhase? = null,
     ) {
-        state.fail(run.id, outputText, errorCode, errorMessage)?.also(events::publish)
+        val result =
+            automaticRetryScheduler.failAndSchedule(
+                runId = run.id,
+                outputText = outputText,
+                errorCode = errorCode,
+                errorMessage = errorMessage,
+                failurePhase = failurePhase,
+            )
+        result.automaticRetry?.also(events::publish)
+        result.failedRun?.also(events::publish)
     }
 
     private fun instructions(run: AgentRun): String =
@@ -141,12 +154,21 @@ class ExecuteAgentRun(
 
     private fun mapFailure(exception: Exception): AgentRunFailure =
         when (exception) {
+            is AgentModelTransientException -> {
+                val cause = exception.cause
+                if (cause is TimeoutException || cause is HttpTimeoutException) {
+                    AgentRunFailure("AGENT_TIMEOUT", AGENT_TIMEOUT_MESSAGE, exception.phase)
+                } else {
+                    AgentRunFailure("AGENT_UNAVAILABLE", AGENT_UNAVAILABLE_MESSAGE, exception.phase)
+                }
+            }
+
             is CodexExecutionException -> {
-                AgentRunFailure(exception.code, safeMessage(exception))
+                AgentRunFailure("AGENT_EXECUTION_FAILED", AGENT_EXECUTION_FAILED_MESSAGE)
             }
 
             is CodexConfigurationException -> {
-                AgentRunFailure("CODEX_CONFIGURATION", "Codex execution is not configured")
+                AgentRunFailure("AGENT_EXECUTION_FAILED", AGENT_EXECUTION_FAILED_MESSAGE)
             }
 
             is CodexProtocolException -> {
@@ -159,32 +181,33 @@ class ExecuteAgentRun(
                 ) {
                     AgentRunFailure(
                         "MCP_AUTH_REQUIRED",
-                        "MCP připojení vyžaduje nové přihlášení v lokálním Codexu",
+                        MCP_AUTH_REQUIRED_MESSAGE,
                     )
                 } else {
-                    AgentRunFailure("CODEX_UNAVAILABLE", "Codex execution failed")
+                    AgentRunFailure("AGENT_UNAVAILABLE", AGENT_UNAVAILABLE_MESSAGE)
                 }
             }
 
             is TimeoutException, is HttpTimeoutException -> {
-                AgentRunFailure("CODEX_TIMEOUT", "Codex execution timed out")
+                AgentRunFailure("AGENT_TIMEOUT", AGENT_TIMEOUT_MESSAGE)
             }
 
             else -> {
-                AgentRunFailure("CODEX_UNAVAILABLE", "Codex execution failed")
+                AgentRunFailure("AGENT_UNAVAILABLE", AGENT_UNAVAILABLE_MESSAGE)
             }
         }
-
-    private fun safeMessage(exception: CodexExecutionException): String =
-        exception.message?.takeIf(String::isNotBlank)?.take(MAX_ERROR_LENGTH) ?: "Codex execution failed"
 
     private data class AgentRunFailure(
         val code: String,
         val message: String,
+        val phase: AgentModelFailurePhase? = null,
     )
 
     private companion object {
         val LOG: Logger = Logger.getLogger(ExecuteAgentRun::class.java)
-        const val MAX_ERROR_LENGTH = 500
+        const val AGENT_EXECUTION_FAILED_MESSAGE = "Agent odpověď nedokončil. Zkuste to prosím znovu."
+        const val AGENT_UNAVAILABLE_MESSAGE = "Agent je dočasně nedostupný. Zkuste to prosím znovu."
+        const val AGENT_TIMEOUT_MESSAGE = "Odpověď agenta trvala příliš dlouho. Zkuste to prosím znovu."
+        const val MCP_AUTH_REQUIRED_MESSAGE = "Připojení nástroje vyžaduje nové přihlášení."
     }
 }

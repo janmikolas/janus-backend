@@ -4,6 +4,7 @@ import com.takeres.janus.agent.domain.AgentId
 import com.takeres.janus.agent.domain.ConnectorCode
 import com.takeres.janus.chat.domain.AgentRun
 import com.takeres.janus.chat.domain.AgentRunId
+import com.takeres.janus.chat.domain.AgentRunRetryKind
 import com.takeres.janus.chat.domain.AgentRunStatus
 import com.takeres.janus.chat.domain.AgentRunToolPolicy
 import com.takeres.janus.chat.domain.ChatId
@@ -15,6 +16,7 @@ internal object AgentRunPersistenceMapper {
         run: AgentRun,
         messageInternalId: Long,
         agentInternalId: Long,
+        retryOfAgentRunInternalId: Long? = null,
     ): AgentRunJpaEntity =
         AgentRunJpaEntity(
             publicUuid = run.id.value,
@@ -37,6 +39,9 @@ internal object AgentRunPersistenceMapper {
             createdAt = run.createdAt,
             startedAt = run.startedAt,
             completedAt = run.completedAt,
+            retryOfAgentRunInternalId = retryOfAgentRunInternalId,
+            retryKind = run.retryKind?.name,
+            automaticRetryAttempt = run.automaticRetryAttempt,
         )
 
     fun toDomain(
@@ -81,5 +86,13 @@ internal object AgentRunPersistenceMapper {
             createdAt = entity.createdAt,
             startedAt = entity.startedAt,
             completedAt = entity.completedAt,
+            retryOfId = entity.retryOfAgentRun?.publicUuid?.let(::AgentRunId),
+            retryKind =
+                entity.retryKind?.let { value ->
+                    requireNotNull(AgentRunRetryKind.parse(value)) {
+                        "Persisted agent run has unknown retry kind '$value'"
+                    }
+                },
+            automaticRetryAttempt = entity.automaticRetryAttempt,
         )
 }

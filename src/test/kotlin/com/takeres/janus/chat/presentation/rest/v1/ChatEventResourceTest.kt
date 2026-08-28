@@ -33,6 +33,11 @@ import java.util.concurrent.atomic.AtomicReference
 
 class ChatEventResourceTest {
     @Test
+    fun `has an unambiguous constructor for CDI injection`() {
+        assertEquals(1, ChatEventResource::class.java.declaredConstructors.size)
+    }
+
+    @Test
     fun `does not mark the unbounded SSE stream as blocking`() {
         val eventsMethod = ChatEventResource::class.java.getMethod("events", UUID::class.java)
 
@@ -53,6 +58,7 @@ class ChatEventResourceTest {
                 AgentRunEventStream(),
                 ObjectMapper(),
                 rateLimiter,
+                HEARTBEAT_INTERVAL,
             )
         val subscribingThread = Thread.currentThread()
 
@@ -80,9 +86,12 @@ class ChatEventResourceTest {
         val subscription = resource.events(chat.id.value).subscribe().with({}, { error -> throw AssertionError(error) })
 
         assertTrue(rateLimiter.acquired.await(5, TimeUnit.SECONDS))
-        subscription.cancel()
+        val cancellationThread = Thread(subscription::cancel, "vert.x-eventloop-test")
+        cancellationThread.start()
+        cancellationThread.join(TimeUnit.SECONDS.toMillis(5))
         assertTrue(rateLimiter.lease.closed.await(5, TimeUnit.SECONDS))
         assertEquals(1, rateLimiter.lease.closeCount.get())
+        assertNotEquals(cancellationThread, rateLimiter.lease.closeThread.get())
     }
 
     @Test
@@ -102,6 +111,38 @@ class ChatEventResourceTest {
         assertTrue(heartbeatReceived.await(5, TimeUnit.SECONDS))
         subscription.cancel()
         assertTrue(rateLimiter.lease.renewCount.get() >= 1)
+        assertTrue(
+            rateLimiter.lease.renewThread
+                .get()
+                ?.name
+                ?.startsWith("vert.x-eventloop") == false,
+        )
+    }
+
+    @Test
+    fun `runs a blocking lease renewal away from the subscriber thread`() {
+        val owner = account()
+        val chat = chat(owner.id)
+        val rateLimiter = RecordingRateLimiter()
+        val resource = resource(owner, chat, rateLimiter)
+        val renewed = CountDownLatch(1)
+        val renewalTick = AtomicReference<Long?>()
+        val subscriberThread = Thread.currentThread()
+
+        resource
+            .renewLeaseOnWorker(rateLimiter.lease, 42L)
+            .subscribe()
+            .with(
+                { tick ->
+                    renewalTick.set(tick)
+                    renewed.countDown()
+                },
+                { error -> throw AssertionError(error) },
+            )
+
+        assertTrue(renewed.await(5, TimeUnit.SECONDS))
+        assertEquals(42L, renewalTick.get())
+        assertNotEquals(subscriberThread, rateLimiter.lease.renewThread.get())
     }
 
     private fun resource(
@@ -117,6 +158,7 @@ class ChatEventResourceTest {
             AgentRunEventStream(),
             ObjectMapper(),
             rateLimiter,
+            HEARTBEAT_INTERVAL,
         )
 
     private class FixedAuthenticatedUser(
@@ -192,19 +234,25 @@ class ChatEventResourceTest {
         val renewCount = AtomicInteger()
         val closeCount = AtomicInteger()
         val closed = CountDownLatch(1)
+        val renewThread = AtomicReference<Thread?>()
+        val closeThread = AtomicReference<Thread?>()
 
         override fun renew(): Boolean {
+            renewThread.set(Thread.currentThread())
             renewCount.incrementAndGet()
             return true
         }
 
         override fun close() {
+            closeThread.set(Thread.currentThread())
             closeCount.incrementAndGet()
             closed.countDown()
         }
     }
 
     private companion object {
+        val HEARTBEAT_INTERVAL: Duration = Duration.ofSeconds(30)
+
         fun account(): UserAccount =
             UserAccount(
                 id = UserId(UUID.randomUUID()),

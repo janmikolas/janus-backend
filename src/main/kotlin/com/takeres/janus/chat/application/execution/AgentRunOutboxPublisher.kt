@@ -12,7 +12,11 @@ class AgentRunOutboxPublisher(
     private val outbox: AgentRunOutboxRepository,
 ) {
     @Transactional
-    fun pending(limit: Int): List<PendingAgentRunDispatch> = outbox.findUnpublished(limit)
+    fun pending(limit: Int): List<PendingAgentRunDispatch> =
+        outbox.findDue(
+            availableAt = Instant.now(Clock.systemUTC()),
+            limit = limit,
+        )
 
     @Transactional
     fun markPublished(event: PendingAgentRunDispatch): Boolean {

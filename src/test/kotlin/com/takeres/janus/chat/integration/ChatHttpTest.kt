@@ -250,8 +250,105 @@ class ChatHttpTest {
             .statusCode(200)
             .body("messages[0].agentRuns.status", contains("FAILED", "COMPLETED"))
             .body("messages[0].agentRuns.outputText", contains("Částečný výstup", "Druhý hotov"))
-            .body("messages[0].agentRuns[0].errorCode", equalTo("codex_disconnected"))
-            .body("messages[0].agentRuns[1].errorCode", nullValue())
+            .body("messages[0].agentRuns[0].errorCode", equalTo("AGENT_UNAVAILABLE"))
+            .body(
+                "messages[0].agentRuns[0].errorMessage",
+                equalTo("Agent je dočasně nedostupný. Zkuste to prosím znovu."),
+            ).body("messages[0].agentRuns[1].errorCode", nullValue())
+    }
+
+    @Test
+    fun `retries an owned failed run as a linked queued run with its own outbox event`() {
+        val session = registeredSession("chat-run-retry")
+        val agent = createAgent(session, "Retry agent")
+        val chatUuid = createChat(session, "Retry chat")
+        val messageUuid = addMessage(session, chatUuid, "Zkus to", "SINGLE", listOf(agent))
+        val sourceRunId = persistedRuns(messageUuid).single().runId
+        val startedAt = Instant.parse("2026-08-28T12:00:00Z")
+        assertEquals("RUNNING", agentRuns.claimQueued(sourceRunId, startedAt)?.status?.name)
+        assertEquals(
+            "FAILED",
+            agentRuns
+                .fail(
+                    sourceRunId,
+                    "Částečně",
+                    "CODEX_UPSTREAM",
+                    "Codex provider detail",
+                    startedAt.plusSeconds(1),
+                )?.status
+                ?.name,
+        )
+
+        val response =
+            given()
+                .cookie("janus-session", session)
+                .post("/api/v1/chats/$chatUuid/agent-runs/${sourceRunId.value}/retries")
+                .then()
+                .statusCode(201)
+                .body("uuid", notNullValue())
+                .body("messageUuid", equalTo(messageUuid))
+                .body("agentUuid", equalTo(agent))
+                .body("status", equalTo("QUEUED"))
+                .body("model", equalTo("gpt-5.6-luna"))
+                .body("toolPolicy", equalTo("MCP_ALLOWLIST"))
+                .body("connectorCodes", equalTo(listOf("KOSIK")))
+                .body("outputText", equalTo(""))
+                .body("errorCode", nullValue())
+                .body("errorMessage", nullValue())
+                .body("startedAt", nullValue())
+                .body("completedAt", nullValue())
+                .body("retryOfUuid", equalTo(sourceRunId.value.toString()))
+                .body("retryKind", equalTo("MANUAL"))
+                .body("automaticRetryAttempt", equalTo(0))
+                .extract()
+                .response()
+        val retryRunId = AgentRunId(UUID.fromString(response.path("uuid")))
+
+        assertEquals("FAILED", agentRuns.findById(sourceRunId)?.status?.name)
+        assertEquals(sourceRunId, agentRuns.findById(retryRunId)?.retryOfId)
+        assertEquals(2, countOutboxEvents(messageUuid))
+        given()
+            .cookie("janus-session", session)
+            .get("/api/v1/chats/$chatUuid")
+            .then()
+            .statusCode(200)
+            .body("messages[0].agentRuns", hasSize<Any>(2))
+            .body("messages[0].agentRuns[0].errorCode", equalTo("AGENT_EXECUTION_FAILED"))
+            .body("messages[0].agentRuns[0].errorMessage", equalTo("Agent odpověď nedokončil. Zkuste to prosím znovu."))
+            .body("messages[0].agentRuns[1].retryOfUuid", equalTo(sourceRunId.value.toString()))
+            .body("messages[0].agentRuns[1].retryKind", equalTo("MANUAL"))
+            .body("messages[0].agentRuns[1].automaticRetryAttempt", equalTo(0))
+    }
+
+    @Test
+    fun `hides foreign or mismatched runs and rejects retry before failure`() {
+        val ownerSession = registeredSession("chat-retry-owner")
+        val otherSession = registeredSession("chat-retry-other")
+        val agent = createAgent(ownerSession, "Owned retry agent")
+        val chatUuid = createChat(ownerSession, "Owned retry chat")
+        val otherChatUuid = createChat(ownerSession, "Other retry chat")
+        val messageUuid = addMessage(ownerSession, chatUuid, "Čeká", "SINGLE", listOf(agent))
+        val sourceRunId = persistedRuns(messageUuid).single().runId
+
+        given()
+            .cookie("janus-session", ownerSession)
+            .post("/api/v1/chats/$chatUuid/agent-runs/${sourceRunId.value}/retries")
+            .then()
+            .statusCode(409)
+            .body("code", equalTo("agent_run_retry_conflict"))
+
+        listOf(
+            otherSession to chatUuid,
+            ownerSession to otherChatUuid,
+        ).forEach { (session, pathChatUuid) ->
+            given()
+                .cookie("janus-session", session)
+                .post("/api/v1/chats/$pathChatUuid/agent-runs/${sourceRunId.value}/retries")
+                .then()
+                .statusCode(404)
+                .body("code", equalTo("agent_run_not_found"))
+        }
+        assertEquals(1, countOutboxEvents(messageUuid))
     }
 
     @Test

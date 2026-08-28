@@ -26,6 +26,9 @@ data class AgentRun(
     val createdAt: Instant,
     val startedAt: Instant?,
     val completedAt: Instant?,
+    val retryOfId: AgentRunId? = null,
+    val retryKind: AgentRunRetryKind? = null,
+    val automaticRetryAttempt: Int = 0,
 ) {
     init {
         require(agentName.isNotBlank()) { "Agent run name snapshot must not be blank" }
@@ -41,6 +44,7 @@ data class AgentRun(
             }
         }
         requireLifecycleIsConsistent()
+        requireRetryMetadataIsConsistent()
     }
 
     private fun requireLifecycleIsConsistent() {
@@ -87,5 +91,31 @@ data class AgentRun(
         require((providerThreadId == null) == (providerTurnId == null)) {
             "Provider execution identifiers must be recorded together"
         }
+    }
+
+    private fun requireRetryMetadataIsConsistent() {
+        require(retryOfId != id) { "Agent run must not retry itself" }
+        when (retryKind) {
+            null -> {
+                require(retryOfId == null) { "Original agent run must not reference a retry source" }
+                require(automaticRetryAttempt == 0) { "Original agent run must not have an automatic retry attempt" }
+            }
+
+            AgentRunRetryKind.MANUAL -> {
+                require(retryOfId != null) { "Manual retry must reference its source run" }
+                require(automaticRetryAttempt == 0) { "Manual retry must start a fresh automatic retry cycle" }
+            }
+
+            AgentRunRetryKind.AUTOMATIC -> {
+                require(retryOfId != null) { "Automatic retry must reference its source run" }
+                require(automaticRetryAttempt in 1..MAXIMUM_AUTOMATIC_RETRY_ATTEMPTS) {
+                    "Automatic retry attempt must be between 1 and $MAXIMUM_AUTOMATIC_RETRY_ATTEMPTS"
+                }
+            }
+        }
+    }
+
+    private companion object {
+        const val MAXIMUM_AUTOMATIC_RETRY_ATTEMPTS = 3
     }
 }
