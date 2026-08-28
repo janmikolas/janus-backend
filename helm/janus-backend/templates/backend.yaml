@@ -1,0 +1,191 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "janus-backend.fullname" . }}
+  labels:
+    {{- include "janus-backend.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend
+spec:
+  replicas: {{ .Values.backend.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "janus-backend.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "janus-backend.selectorLabels" . | nindent 8 }}
+        {{- with .Values.backend.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.backend.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "janus-backend.serviceAccountName" . }}
+      automountServiceAccountToken: false
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        {{- if .Values.postgresql.enabled }}
+        - name: janus-wait-for-postgresql
+          image: busybox:1.37
+          command: ["sh", "-ec", "until nc -z {{ include "janus-backend.postgresqlName" . }} 5432; do sleep 2; done"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+        {{- end }}
+        {{- if .Values.mongodb.enabled }}
+        - name: janus-wait-for-mongodb
+          image: busybox:1.37
+          command: ["sh", "-ec", "until nc -z {{ include "janus-backend.mongodbName" . }} 27017; do sleep 2; done"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+        {{- end }}
+        {{- if .Values.redis.enabled }}
+        - name: janus-wait-for-redis
+          image: busybox:1.37
+          command: ["sh", "-ec", "until nc -z {{ include "janus-backend.redisName" . }} 6379; do sleep 2; done"]
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+        {{- end }}
+      containers:
+        - name: janus-backend
+          image: "{{ .Values.backend.image.repository }}:{{ .Values.backend.image.tag }}"
+          imagePullPolicy: {{ .Values.backend.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            - name: QUARKUS_HTTP_HOST
+              value: 0.0.0.0
+            - name: JANUS_AUTH_SESSION_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "janus-backend.fullname" . }}-auth
+                  key: session-encryption-key
+            - name: JANUS_RATE_LIMIT_AUDIT_HASH_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "janus-backend.fullname" . }}-auth
+                  key: rate-limit-audit-hash-key
+            {{- if .Values.postgresql.enabled }}
+            - name: QUARKUS_DATASOURCE_DB_KIND
+              value: postgresql
+            - name: QUARKUS_DATASOURCE_JDBC_URL
+              value: "jdbc:postgresql://{{ include "janus-backend.postgresqlName" . }}:5432/{{ .Values.postgresql.auth.database }}"
+            - name: QUARKUS_DATASOURCE_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "janus-backend.postgresqlName" . }}
+                  key: username
+            - name: QUARKUS_DATASOURCE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "janus-backend.postgresqlName" . }}
+                  key: password
+            {{- end }}
+            {{- if .Values.redis.enabled }}
+            - name: QUARKUS_REDIS_HOSTS
+              value: "redis://{{ include "janus-backend.redisName" . }}:6379"
+            - name: QUARKUS_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "janus-backend.redisName" . }}
+                  key: password
+            {{- end }}
+            {{- if .Values.mongodb.enabled }}
+            - name: JANUS_MONGODB_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "janus-backend.mongodbName" . }}
+                  key: username
+            - name: JANUS_MONGODB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "janus-backend.mongodbName" . }}
+                  key: password
+            - name: QUARKUS_MONGODB_CONNECTION_STRING
+              value: "mongodb://$(JANUS_MONGODB_USERNAME):$(JANUS_MONGODB_PASSWORD)@{{ include "janus-backend.mongodbName" . }}:27017/{{ .Values.mongodb.auth.database }}?authSource=admin"
+            - name: QUARKUS_MONGODB_DATABASE
+              value: {{ .Values.mongodb.auth.database | quote }}
+            {{- end }}
+            {{- if .Values.otelCollector.enabled }}
+            - name: QUARKUS_OTEL_EXPORTER_OTLP_ENDPOINT
+              value: "http://{{ include "janus-backend.otelName" . }}:4317"
+            {{- end }}
+            {{- with .Values.backend.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          startupProbe:
+            httpGet:
+              path: /q/health/started
+              port: http
+            failureThreshold: 30
+            periodSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /q/health/ready
+              port: http
+            initialDelaySeconds: 2
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /q/health/live
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            {{- toYaml .Values.backend.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "janus-backend.fullname" . }}
+  labels:
+    {{- include "janus-backend.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backend
+spec:
+  type: {{ .Values.backend.service.type }}
+  ports:
+    - name: http
+      port: {{ .Values.backend.service.port }}
+      targetPort: http
+      protocol: TCP
+  selector:
+    {{- include "janus-backend.selectorLabels" . | nindent 4 }}

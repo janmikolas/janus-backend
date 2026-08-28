@@ -1,0 +1,194 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "Janus backend Helm values",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "fullnameOverride",
+    "global",
+    "backend",
+    "postgresql",
+    "mongodb",
+    "redis",
+    "otelCollector",
+    "ingress",
+    "serviceAccount"
+  ],
+  "properties": {
+    "fullnameOverride": {
+      "type": "string",
+      "pattern": "^janus-[a-z0-9-]+$",
+      "maxLength": 63,
+      "description": "Explicit janus-prefixed base name for all chart resources."
+    },
+    "global": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["imagePullSecrets"],
+      "properties": {
+        "imagePullSecrets": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name"],
+            "properties": {"name": {"type": "string"}}
+          }
+        }
+      }
+    },
+    "backend": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["replicaCount", "image", "service", "podAnnotations", "podLabels", "resources", "auth", "rateLimit", "extraEnv"],
+      "properties": {
+        "replicaCount": {"type": "integer", "minimum": 1},
+        "image": {"$ref": "#/definitions/image"},
+        "service": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "port"],
+          "properties": {
+            "type": {"type": "string", "enum": ["ClusterIP", "NodePort", "LoadBalancer"]},
+            "port": {"type": "integer", "minimum": 1, "maximum": 65535}
+          }
+        },
+        "podAnnotations": {"type": "object"},
+        "podLabels": {"type": "object"},
+        "resources": {"type": "object"},
+        "auth": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sessionEncryptionKey"],
+          "properties": {
+            "sessionEncryptionKey": {
+              "type": "string",
+              "minLength": 16,
+              "description": "Encryption key for the Quarkus form-authentication session cookie."
+            }
+          }
+        },
+        "rateLimit": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["auditHashKey"],
+          "properties": {
+            "auditHashKey": {
+              "type": "string",
+              "minLength": 16,
+              "description": "HMAC key used to pseudonymize rate-limit audit subjects."
+            }
+          }
+        },
+        "extraEnv": {"type": "array", "items": {"type": "object"}}
+      }
+    },
+    "postgresql": {"$ref": "#/definitions/database"},
+    "mongodb": {"$ref": "#/definitions/database"},
+    "redis": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "image", "auth", "resources"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "image": {"$ref": "#/definitions/image"},
+        "auth": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["password"],
+          "properties": {
+            "password": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Development-only default; inject a real secret for any shared environment."
+            }
+          }
+        },
+        "resources": {"type": "object"}
+      }
+    },
+    "otelCollector": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "image", "resources", "exporter"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "image": {"$ref": "#/definitions/image"},
+        "resources": {"type": "object"},
+        "exporter": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["verbosity"],
+          "properties": {"verbosity": {"type": "string", "enum": ["basic", "normal", "detailed"]}}
+        }
+      }
+    },
+    "ingress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "className", "annotations", "hosts", "tls"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "className": {"type": "string"},
+        "annotations": {"type": "object"},
+        "hosts": {"type": "array", "items": {"type": "object"}},
+        "tls": {"type": "array", "items": {"type": "object"}}
+      }
+    },
+    "serviceAccount": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["create", "annotations", "name"],
+      "properties": {
+        "create": {"type": "boolean"},
+        "annotations": {"type": "object"},
+        "name": {"type": "string"}
+      }
+    }
+  },
+  "definitions": {
+    "image": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["repository", "tag", "pullPolicy"],
+      "properties": {
+        "repository": {"type": "string", "minLength": 1},
+        "tag": {"type": ["string", "number"]},
+        "pullPolicy": {"type": "string", "enum": ["Always", "IfNotPresent", "Never"]}
+      }
+    },
+    "database": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["enabled", "image", "auth", "persistence", "resources"],
+      "properties": {
+        "enabled": {"type": "boolean"},
+        "image": {"$ref": "#/definitions/image"},
+        "auth": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["database", "username", "password"],
+          "properties": {
+            "database": {"type": "string", "minLength": 1},
+            "username": {"type": "string", "minLength": 1},
+            "password": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Development-only default; inject a real secret for any shared environment."
+            }
+          }
+        },
+        "persistence": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "size", "storageClass"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "size": {"type": "string", "pattern": "^[0-9]+(Mi|Gi|Ti)$"},
+            "storageClass": {"type": "string"}
+          }
+        },
+        "resources": {"type": "object"}
+      }
+    }
+  }
+}

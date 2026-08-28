@@ -1,0 +1,231 @@
+name: janus-backend
+
+services:
+  janus-backend:
+    build:
+      context: .
+      dockerfile: src/main/docker/Dockerfile.dev
+    image: janus-backend:dev
+    container_name: janus-backend
+    restart: unless-stopped
+    environment:
+      QUARKUS_HTTP_HOST: 0.0.0.0
+      QUARKUS_DATASOURCE_DB_KIND: postgresql
+      QUARKUS_DATASOURCE_JDBC_URL: jdbc:postgresql://janus-postgresql:5432/${JANUS_POSTGRES_DB:-janus}
+      QUARKUS_DATASOURCE_USERNAME: ${JANUS_POSTGRES_USER:-janus}
+      QUARKUS_DATASOURCE_PASSWORD: ${JANUS_POSTGRES_PASSWORD:-janus-dev-only}
+      JANUS_AUTH_SESSION_ENCRYPTION_KEY: ${JANUS_AUTH_SESSION_ENCRYPTION_KEY:-janus-dev-session-encryption-key}
+      QUARKUS_MONGODB_CONNECTION_STRING: mongodb://${JANUS_MONGODB_USER:-janus}:${JANUS_MONGODB_PASSWORD:-janus-dev-only}@janus-mongodb:27017/${JANUS_MONGODB_DATABASE:-janus}?authSource=admin
+      QUARKUS_MONGODB_DATABASE: ${JANUS_MONGODB_DATABASE:-janus}
+      QUARKUS_REDIS_HOSTS: redis://janus-redis:6379
+      QUARKUS_REDIS_PASSWORD: ${JANUS_REDIS_PASSWORD:-janus-dev-only}
+      JANUS_RATE_LIMIT_AUDIT_HASH_KEY: ${JANUS_RATE_LIMIT_AUDIT_HASH_KEY:-janus-dev-rate-limit-audit-key}
+      QUARKUS_OTEL_EXPORTER_OTLP_ENDPOINT: http://janus-otel-collector:4317
+      JANUS_EXECUTION_ENABLED: ${JANUS_EXECUTION_ENABLED:-true}
+      JANUS_SERVICE_BUS_CONNECTION_STRING: Endpoint=sb://janus-servicebus-emulator;SharedAccessKeyName=RootManageSharedAccessKey;SharedAccessKey=SAS_KEY_VALUE;UseDevelopmentEmulator=true;
+      JANUS_SERVICE_BUS_QUEUE_NAME: ${JANUS_SERVICE_BUS_QUEUE_NAME:-agent-run-requested}
+      JANUS_CODEX_APP_SERVER_URL: ${JANUS_CODEX_APP_SERVER_URL:-ws://host.docker.internal:4500}
+      JANUS_CODEX_CAPABILITY_TOKEN_FILE: /run/secrets/janus-codex-capability-token
+      JANUS_CODEX_MODEL: ${JANUS_CODEX_MODEL:-gpt-5.6-luna}
+      JANUS_CODEX_MCP_ENABLED: ${JANUS_CODEX_MCP_ENABLED:-false}
+      JANUS_CODEX_WORKSPACE_PATH: ${JANUS_CODEX_WORKSPACE_PATH:-/tmp/janus-codex}
+    ports:
+      - "${JANUS_BACKEND_PORT:-8080}:8080"
+      - "${JANUS_DEBUG_PORT:-5005}:5005"
+    volumes:
+      - .:/workspace
+      - janus-backend-build:/workspace/build
+      - ${JANUS_CODEX_TOKEN_FILE:-/dev/null}:/run/secrets/janus-codex-capability-token:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      janus-postgresql:
+        condition: service_healthy
+      janus-mongodb:
+        condition: service_healthy
+      janus-redis:
+        condition: service_healthy
+      janus-otel-collector:
+        condition: service_healthy
+      janus-servicebus-ready:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1:8080/q/health/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 30s
+    networks:
+      - janus-backend-network
+
+  janus-servicebus-emulator:
+    image: ${JANUS_SERVICEBUS_EMULATOR_IMAGE:-mcr.microsoft.com/azure-messaging/servicebus-emulator:2.0.0}
+    container_name: janus-servicebus-emulator
+    restart: unless-stopped
+    environment:
+      ACCEPT_EULA: ${JANUS_SERVICEBUS_ACCEPT_EULA:-N}
+      SQL_SERVER: janus-servicebus-sql
+      MSSQL_SA_PASSWORD: ${JANUS_SERVICEBUS_SQL_PASSWORD:-JanusServiceBus1!}
+      SQL_WAIT_INTERVAL: ${JANUS_SERVICEBUS_SQL_WAIT_INTERVAL:-5}
+      EMULATOR_HTTP_PORT: 5300
+    volumes:
+      - ./infra/servicebus/Config.json:/ServiceBus_Emulator/ConfigFiles/Config.json:ro
+    ports:
+      - "127.0.0.1:${JANUS_SERVICEBUS_AMQP_PORT:-5672}:5672"
+      - "127.0.0.1:${JANUS_SERVICEBUS_HEALTH_PORT:-5300}:5300"
+    depends_on:
+      janus-servicebus-sql:
+        condition: service_healthy
+    networks:
+      - janus-backend-network
+
+  janus-servicebus-sql:
+    image: ${JANUS_SERVICEBUS_SQL_IMAGE:-mcr.microsoft.com/mssql/server:2022-latest}
+    container_name: janus-servicebus-sql
+    restart: unless-stopped
+    environment:
+      ACCEPT_EULA: ${JANUS_SERVICEBUS_ACCEPT_EULA:-N}
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${JANUS_SERVICEBUS_SQL_PASSWORD:-JanusServiceBus1!}
+    volumes:
+      - janus-servicebus-sql-data:/var/opt/mssql
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          /opt/mssql-tools18/bin/sqlcmd -S 127.0.0.1 -U sa
+          -P "$${MSSQL_SA_PASSWORD}" -C -Q "SELECT 1" -b -o /dev/null
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+    networks:
+      - janus-backend-network
+
+  janus-servicebus-ready:
+    image: ${JANUS_CURL_IMAGE:-curlimages/curl:8.16.0}
+    container_name: janus-servicebus-ready
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - >-
+        until curl --fail --silent
+        http://janus-servicebus-emulator:5300/health >/dev/null;
+        do sleep 2; done
+    depends_on:
+      janus-servicebus-emulator:
+        condition: service_started
+    networks:
+      - janus-backend-network
+
+  janus-postgresql:
+    image: ${JANUS_POSTGRES_IMAGE:-postgres:18.6-alpine}
+    container_name: janus-postgresql
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${JANUS_POSTGRES_DB:-janus}
+      POSTGRES_USER: ${JANUS_POSTGRES_USER:-janus}
+      POSTGRES_PASSWORD: ${JANUS_POSTGRES_PASSWORD:-janus-dev-only}
+    ports:
+      - "${JANUS_POSTGRES_PORT:-5432}:5432"
+    volumes:
+      # PostgreSQL 18+ stores data below a major-version-specific directory.
+      - janus-postgresql-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    networks:
+      - janus-backend-network
+
+  janus-mongodb:
+    image: ${JANUS_MONGODB_IMAGE:-mongo:8.3.2}
+    container_name: janus-mongodb
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${JANUS_MONGODB_USER:-janus}
+      MONGO_INITDB_ROOT_PASSWORD: ${JANUS_MONGODB_PASSWORD:-janus-dev-only}
+      MONGO_INITDB_DATABASE: ${JANUS_MONGODB_DATABASE:-janus}
+      # MongoDB's image defaults rseq=0 and rejects newer, already-fixed 7.1+ kernels.
+      # Keep this dev-only compatibility override until SERVER-121912 is fully released.
+      GLIBC_TUNABLES: ${JANUS_MONGODB_GLIBC_TUNABLES:-glibc.pthread.rseq=1}
+    ports:
+      - "${JANUS_MONGODB_PORT:-27017}:27017"
+    volumes:
+      - janus-mongodb-data:/data/db
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          mongosh --quiet --host 127.0.0.1 --port 27017
+          --username "$${MONGO_INITDB_ROOT_USERNAME}"
+          --password "$${MONGO_INITDB_ROOT_PASSWORD}"
+          --authenticationDatabase admin
+          --eval "quit(db.adminCommand('ping').ok ? 0 : 1)"
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+    networks:
+      - janus-backend-network
+
+  janus-redis:
+    image: ${JANUS_REDIS_IMAGE:-redis:8.8.2-alpine}
+    container_name: janus-redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --appendonly
+      - "no"
+      - --save
+      - ""
+      - --requirepass
+      - ${JANUS_REDIS_PASSWORD:-janus-dev-only}
+    environment:
+      REDIS_PASSWORD: ${JANUS_REDIS_PASSWORD:-janus-dev-only}
+    ports:
+      - "127.0.0.1:${JANUS_REDIS_PORT:-6379}:6379"
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$${REDIS_PASSWORD}\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    networks:
+      - janus-backend-network
+
+  janus-otel-collector:
+    image: ${JANUS_OTEL_COLLECTOR_IMAGE:-otel/opentelemetry-collector-contrib:0.159.0}
+    container_name: janus-otel-collector
+    restart: unless-stopped
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ./infra/otel/collector-config.yaml:/etc/otelcol-contrib/config.yaml:ro
+    ports:
+      - "${JANUS_OTEL_GRPC_PORT:-4317}:4317"
+      - "${JANUS_OTEL_HTTP_PORT:-4318}:4318"
+      - "${JANUS_OTEL_HEALTH_PORT:-13133}:13133"
+    healthcheck:
+      test: ["CMD", "/otelcol-contrib", "validate", "--config=/etc/otelcol-contrib/config.yaml"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - janus-backend-network
+
+volumes:
+  janus-backend-build:
+    name: janus-backend-build
+  janus-postgresql-data:
+    name: janus-postgresql-data
+  janus-mongodb-data:
+    name: janus-mongodb-data
+  janus-servicebus-sql-data:
+    name: janus-servicebus-sql-data
+networks:
+  janus-backend-network:
+    name: janus-backend-network
+    driver: bridge

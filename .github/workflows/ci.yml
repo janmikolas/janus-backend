@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Validate Gradle Wrapper
+        uses: gradle/actions/wrapper-validation@v6
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Verify Docker for Testcontainers
+        run: docker info
+
+      - name: Run static analysis and formatting checks
+        run: ./gradlew --no-daemon detekt ktlintCheck
+
+      - name: Run unit and integration tests
+        run: ./gradlew --no-daemon test integrationTest
+
+      - name: Build application
+        run: ./gradlew --no-daemon build
+
+      - name: Build Docker image
+        run: docker build --file src/main/docker/Dockerfile.jvm --tag janus-backend:ci .

@@ -1,0 +1,125 @@
+fullnameOverride: janus-backend
+
+global:
+  imagePullSecrets: []
+
+backend:
+  replicaCount: 1
+  image:
+    repository: janus-backend
+    tag: dev
+    pullPolicy: IfNotPresent
+  service:
+    type: ClusterIP
+    port: 8080
+  podAnnotations: {}
+  podLabels: {}
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 768Mi
+  auth:
+    # Development-only default. Override for every non-local deployment.
+    sessionEncryptionKey: janus-dev-session-encryption-key
+  rateLimit:
+    # Development-only HMAC key used to pseudonymize audit subjects.
+    auditHashKey: janus-dev-rate-limit-audit-key
+  extraEnv: []
+
+postgresql:
+  enabled: true
+  image:
+    repository: postgres
+    tag: 18.6-alpine
+    pullPolicy: IfNotPresent
+  auth:
+    database: janus
+    username: janus
+    # Development-only default. Override for every non-local deployment.
+    password: janus-dev-only
+  persistence:
+    enabled: true
+    size: 2Gi
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+mongodb:
+  enabled: true
+  image:
+    repository: mongo
+    tag: 8.3.2
+    pullPolicy: IfNotPresent
+  auth:
+    database: janus
+    username: janus
+    # Development-only default. Override for every non-local deployment.
+    password: janus-dev-only
+  persistence:
+    enabled: true
+    size: 2Gi
+    storageClass: ""
+  resources:
+    requests:
+      cpu: 50m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 768Mi
+
+redis:
+  enabled: true
+  image:
+    repository: redis
+    tag: 8.8.2-alpine
+    pullPolicy: IfNotPresent
+  auth:
+    # Development-only default. Override for every non-local deployment.
+    password: janus-dev-only
+  resources:
+    requests:
+      cpu: 25m
+      memory: 32Mi
+    limits:
+      cpu: 250m
+      memory: 128Mi
+
+otelCollector:
+  enabled: true
+  image:
+    repository: otel/opentelemetry-collector-contrib
+    tag: 0.159.0
+    pullPolicy: IfNotPresent
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 384Mi
+  exporter:
+    verbosity: normal
+
+ingress:
+  enabled: false
+  className: traefik
+  annotations: {}
+  hosts:
+    - host: janus.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+serviceAccount:
+  create: true
+  annotations: {}
+  name: ""

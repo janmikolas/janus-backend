@@ -1,0 +1,30 @@
+# Environment and local configuration
+.env
+.env.*
+!.env.example
+.secrets/
+
+# Dependencies and generated output
+vendor/
+node_modules/
+build/
+.gradle/
+.kotlin/
+dist/
+coverage/
+
+# Runtime data and logs
+*.log
+logs/
+tmp/
+temp/
+cache/
+
+# IDE and operating system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Quarkus development state
+.quarkus/

@@ -1,0 +1,16 @@
+Janus backend has been deployed as {{ include "janus-backend.fullname" . }}.
+
+Wait until all workloads are ready:
+  kubectl rollout status deployment/{{ include "janus-backend.fullname" . }} -n {{ .Release.Namespace }}
+
+Access the backend locally:
+  kubectl port-forward -n {{ .Release.Namespace }} service/{{ include "janus-backend.fullname" . }} 8080:{{ .Values.backend.service.port }}
+
+Then open:
+  API:        http://127.0.0.1:8080
+  Health:     http://127.0.0.1:8080/q/health
+  OpenAPI:    http://127.0.0.1:8080/q/openapi
+  Swagger UI: http://127.0.0.1:8080/q/swagger-ui
+
+WARNING: The default credentials and security keys are intentionally development-only.
+Override backend.auth.sessionEncryptionKey, backend.rateLimit.auditHashKey, postgresql.auth.password, mongodb.auth.password, and redis.auth.password outside an isolated local cluster.

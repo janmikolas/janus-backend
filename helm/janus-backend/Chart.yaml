@@ -1,0 +1,9 @@
+apiVersion: v2
+name: janus-backend
+description: Self-contained development chart for the Janus backend and its data/telemetry services
+type: application
+version: 0.1.0
+appVersion: "dev"
+kubeVersion: ">=1.29.0-0"
+annotations:
+  artifacthub.io/license: Proprietary
