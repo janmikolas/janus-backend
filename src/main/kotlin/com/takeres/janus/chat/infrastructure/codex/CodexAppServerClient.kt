@@ -381,7 +381,6 @@ internal fun codexThreadConfig(allowedConnectors: Set<ConnectorCode>): Map<Strin
             mapOf(
                 "kosik" to mcpServerConfig(ConnectorCode.KOSIK in allowedConnectors),
                 "rohlik" to mcpServerConfig(ConnectorCode.ROHLIK in allowedConnectors),
-                "openaiDeveloperDocs" to mapOf("enabled" to false),
             ),
         "apps" to mapOf("_default" to mapOf("enabled" to false)),
     )

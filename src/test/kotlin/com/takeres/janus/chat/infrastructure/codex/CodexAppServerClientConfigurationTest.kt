@@ -55,7 +55,6 @@ class CodexAppServerClientConfigurationTest {
                     mapOf(
                         "kosik" to mapOf("enabled" to true, "required" to true),
                         "rohlik" to mapOf("enabled" to false),
-                        "openaiDeveloperDocs" to mapOf("enabled" to false),
                     ),
                 "apps" to mapOf("_default" to mapOf("enabled" to false)),
             ),
@@ -73,7 +72,6 @@ class CodexAppServerClientConfigurationTest {
                     mapOf(
                         "kosik" to mapOf("enabled" to true, "required" to true),
                         "rohlik" to mapOf("enabled" to true, "required" to true),
-                        "openaiDeveloperDocs" to mapOf("enabled" to false),
                     ),
                 "apps" to mapOf("_default" to mapOf("enabled" to false)),
             ),

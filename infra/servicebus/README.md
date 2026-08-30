@@ -42,9 +42,10 @@ Set `JANUS_SERVICEBUS_ACCEPT_EULA=Y` in `.env`. Keep the checked-in `N` value
 until the terms have actually been accepted. The SQL password in the template
 is development-only and must be replaced for any shared environment.
 
-Start the safe host helper from the backend directory. It creates an ignored
-capability-token file and a dedicated empty workspace at `/tmp/janus-codex`,
-then starts the host-side Codex app-server:
+Start the safe host helper from the backend directory. It requires `codex`,
+`openssl`, and `jq`, creates an ignored capability-token file and a dedicated
+empty workspace at `/tmp/janus-codex`, then starts the host-side Codex
+app-server:
 
 ```sh
 ./infra/codex/start-app-server.sh
@@ -57,8 +58,11 @@ workspace path. Compose bind-mounts only the token file into the backend at
 path is sent to app-server as `thread/start.cwd` or `thread/resume.cwd`; it is
 not a Docker path.
 
-The helper is equivalent to the following explicit command after a token file
-and the isolated workspace have been created:
+Before executing the equivalent command below, the helper reads
+`codex mcp list --json` and adds one
+`-c 'mcp_servers.<configured-name>.enabled=false'` override for every MCP
+server that is actually configured on the host. For a host with only the
+Janus-supported servers, the resulting command is equivalent to:
 
 ```sh
 codex app-server \
@@ -68,19 +72,23 @@ codex app-server \
   -c 'model="gpt-5.6-luna"' \
   -c 'mcp_servers.kosik.enabled=false' \
   -c 'mcp_servers.rohlik.enabled=false' \
-  -c 'mcp_servers.openaiDeveloperDocs.enabled=false' \
   -c 'apps._default.enabled=false'
 ```
 
 The non-loopback listener is required so the backend container can reach the
 host through `host.docker.internal`. Capability-token authentication is
 mandatory. Keep TCP port 4500 blocked from public networks; Compose does not
-publish or proxy it. The explicit process overrides are a fail-closed
-baseline: all known MCP servers and all Codex Apps are disabled before Janus
-starts a run. An empty `mcp_servers={}` override is not equivalent because
-Codex merges configuration layers and would retain globally configured
-servers. The backend starts Codex threads with the dedicated workspace and a
-read-only sandbox; it must not send the host source repository as `cwd`.
+publish or proxy it. The generated process overrides are a fail-closed
+baseline: every MCP server configured on the host and all Codex Apps are
+disabled before Janus starts a run. The helper does not create overrides for
+server names absent from the Codex configuration because an `enabled` flag
+without a `command` or `url` is not a valid MCP transport. An empty
+`mcp_servers={}` override is not equivalent because Codex merges configuration
+layers and would retain globally configured servers. Configured MCP names must
+contain only letters, numbers, `_`, or `-`; the helper fails closed instead of
+passing an ambiguous dotted override for any other name. The backend starts
+Codex threads with the dedicated workspace and a read-only sandbox; it must not
+send the host source repository as `cwd`.
 The first run for one `(Chat, Agent)` pair uses `thread/start` with
 `ephemeral=false`; later terminal runs in that pair use `thread/resume` with
 the persisted thread ID. Legacy ephemeral thread IDs are deliberately not
@@ -95,8 +103,7 @@ value:
 {
   "mcp_servers": {
     "kosik": { "enabled": true, "required": true },
-    "rohlik": { "enabled": false },
-    "openaiDeveloperDocs": { "enabled": false }
+    "rohlik": { "enabled": false }
   },
   "apps": {
     "_default": { "enabled": false }

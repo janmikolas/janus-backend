@@ -20,6 +20,11 @@ if ! command -v openssl >/dev/null 2>&1; then
     exit 1
 fi
 
+if ! command -v jq >/dev/null 2>&1; then
+    echo "jq is required to build the fail-closed MCP configuration" >&2
+    exit 1
+fi
+
 umask 077
 mkdir -p "$(dirname -- "$codex_token_file")" "$codex_workspace_path"
 
@@ -37,12 +42,33 @@ echo "JANUS_CODEX_TOKEN_FILE=$codex_token_file"
 echo "JANUS_CODEX_WORKSPACE_PATH=$codex_workspace_path"
 echo "JANUS_CODEX_MCP_ENABLED=true"
 
-exec codex app-server \
+codex_mcp_overrides=$(
+    codex mcp list --json |
+        jq -r '
+            if type != "array" or
+                any(.[]; (.name | type) != "string" or (.name | test("^[A-Za-z0-9_-]+$") | not))
+            then
+                error("codex mcp list returned an unexpected response")
+            else
+                map("mcp_servers." + .name + ".enabled=false") | join("\n")
+            end
+        '
+)
+
+set -- codex app-server \
     --listen "ws://0.0.0.0:$codex_port" \
     --ws-auth capability-token \
     --ws-token-file "$codex_token_file" \
-    -c "model=\"$codex_model\"" \
-    -c 'mcp_servers.kosik.enabled=false' \
-    -c 'mcp_servers.rohlik.enabled=false' \
-    -c 'mcp_servers.openaiDeveloperDocs.enabled=false' \
-    -c 'apps._default.enabled=false'
+    -c "model=\"$codex_model\""
+
+while IFS= read -r codex_mcp_override; do
+    if [ -n "$codex_mcp_override" ]; then
+        set -- "$@" -c "$codex_mcp_override"
+    fi
+done <<EOF
+$codex_mcp_overrides
+EOF
+
+set -- "$@" -c 'apps._default.enabled=false'
+
+exec "$@"
